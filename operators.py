@@ -762,65 +762,75 @@ class PIXUNWRAP_OT_unwrap_grid(bpy.types.Operator):
 
         selected_faces = [face for face in bm.faces if face.select]
 
-        for quad_group, connected_non_quads in zip(*find_quad_groups(selected_faces)):
-            # print(
-            #     f"UNWRAPPING QUAD ISLAND with {len(quad_group)} quads and {len(connected_non_quads)} attached non-quads"
-            # )
+        try:
+            texture = get_texture_for_faces(obj, selected_faces)
+            texture_size = texture.size[0] if texture is not None else context.scene.pixunwrap_default_texture_size
+        except MultipleMaterialsError as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
 
-            try:
-                texture = get_texture_for_faces(obj, quad_group + connected_non_quads)
-                texture_size = texture.size[0] if texture is not None else context.scene.pixunwrap_default_texture_size
-            except MultipleMaterialsError as e:
-                self.report({"ERROR"}, str(e))
-                return {"CANCELLED"}
+        # Process each seam island independently so the resulting UV
+        # island structure matches what basic unwrap produces.
+        seam_islands = get_connected_components(selected_faces, connected_faces)
 
+        for island_faces in seam_islands:
             for face in selected_faces:
                 face.select = False
-
-            for face in quad_group:
+            for face in island_faces:
                 face.select = True
 
+            # Clear pins so the initial unwrap produces a single UV island
+            uvs_pin(island_faces, uv_layer, False)
             bpy.ops.uv.unwrap(
-                method="ANGLE_BASED",
-                fill_holes=True,
-                correct_aspect=True,
-                use_subsurf_data=False,
-                margin=0.01,
+                method="ANGLE_BASED", fill_holes=True,
+                correct_aspect=True, use_subsurf_data=False, margin=0.01,
             )
 
-            try:
-                grid = Grid(bm, quad_group)
-            except GridBuildException as e:
-                self.report({"ERROR"}, str(e))
-                return {"CANCELLED"}
+            quad_groups, non_quads_per_group = find_quad_groups(island_faces)
+            if not quad_groups:
+                bpy.ops.view3d.pixunwrap_island_to_free_space(modify_texture=False)
+                continue
 
-            grid.straighten_uv(uv_layer, self.snap, texture_size, target_density)
+            saved = save_uvs(island_faces, uv_layer)
+            processed = {}
 
-            # Attach the non-quad faces to the quad grid:
-            uvs_pin(quad_group, uv_layer)
-            uvs_pin(connected_non_quads, uv_layer, False)
-
-            for face in connected_non_quads:
-                face.select = True
-
-            bpy.ops.uv.unwrap(
-                method="ANGLE_BASED",
-                fill_holes=True,
-                correct_aspect=True,
-                use_subsurf_data=False,
-                margin=0.01,
+            group_order = sorted(
+                range(len(quad_groups)),
+                key=lambda i: len(quad_groups[i]),
+                reverse=True,
             )
-            # uvs_snap_to_texel_corner(
-            #     non_quad_group, uv_layer, texture_size, skip_pinned=True
-            # )
-            uvs_pin(connected_non_quads, uv_layer)
 
+            for rank, gi in enumerate(group_order):
+                quad_group = quad_groups[gi]
+
+                try:
+                    grid = Grid(bm, quad_group)
+                except GridBuildException as e:
+                    self.report({"ERROR"}, str(e))
+                    return {"CANCELLED"}
+
+                grid.realign_to_uv_map(uv_layer)
+                original_center = compute_face_center(quad_group, uv_layer)
+                grid.straighten_uv(uv_layer, self.snap, texture_size, target_density)
+
+                if rank == 0:
+                    realign_straightened_grid(quad_group, uv_layer, original_center)
+                else:
+                    align_group_to_processed(quad_group, uv_layer, saved, processed)
+
+                for face in quad_group:
+                    face_saved = {}
+                    for loop in face.loops:
+                        face_saved[loop.vert.index] = saved[(face.index, loop.vert.index)]
+                    processed[face.index] = face_saved
+
+                reposition_non_quads(non_quads_per_group[gi], uv_layer, saved, processed)
+
+            uvs_pin(island_faces, uv_layer)
             bpy.ops.view3d.pixunwrap_island_to_free_space(modify_texture=False)
 
-        # Wrap things up: Reselect all faces (because we messed with selections)
         for face in selected_faces:
             face.select = True
-
         bmesh.update_edit_mesh(obj.data)
 
         return {"FINISHED"}

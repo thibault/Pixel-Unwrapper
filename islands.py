@@ -374,22 +374,304 @@ def connected_faces(face):
 
 
 def find_closest_group(faces, groups):
-    output = [list() for _ in range(len(groups))]
-    for face in faces:
-        print(f"==== Finding closest group for {face.index}")
-        closest_dist = float("inf")
-        closest = -1
-        for i, group in enumerate(groups):
-            for group_face in group:
-                dist = (face.calc_center_bounds() - group_face.calc_center_bounds()).length_squared
-                print(f"distance to {i}/{group_face.index} is {dist}")
-                if dist < closest_dist:
-                    closest_dist = dist
-                    closest = i
+    """Assign each non-quad face to the quad group it connects to via non-seam edges.
 
-        print(f"Closest distance was {closest_dist} for group {closest}")
-        output[closest].append(face)
+    At skin-modifier junctions, non-quads can form chains (e.g. tri→tri→quad)
+    where inner faces have no direct edge to any quad.  This function first
+    assigns faces with direct quad edges, then propagates outward through
+    non-quad chains (BFS).  Falls back to nearest-center-distance only for
+    faces completely disconnected from all groups.
+    """
+    quad_to_group = {}
+    for group_idx, group in enumerate(groups):
+        for quad_face in group:
+            quad_to_group[quad_face.index] = group_idx
+
+    output = [list() for _ in range(len(groups))]
+    assigned = {}
+
+    def assign(face, group_idx):
+        assigned[face.index] = group_idx
+        output[group_idx].append(face)
+
+    def best_group_from_neighbors(face, lookup):
+        """Count non-seam edges to faces in lookup, return the group with most edges."""
+        edge_counts = defaultdict(int)
+        for edge in face.edges:
+            if edge.seam:
+                continue
+            for linked in edge.link_faces:
+                if linked.index in lookup:
+                    edge_counts[lookup[linked.index]] += 1
+        if not edge_counts:
+            return None
+        return max(edge_counts, key=edge_counts.get)
+
+    unassigned = list(faces)
+
+    # First pass: assign faces with direct non-seam edges to quads
+    still_unassigned = []
+    for face in unassigned:
+        group_idx = best_group_from_neighbors(face, quad_to_group)
+        if group_idx is not None:
+            assign(face, group_idx)
+        else:
+            still_unassigned.append(face)
+
+    # Propagation: BFS through chains of non-quads
+    changed = True
+    while changed and still_unassigned:
+        changed = False
+        next_round = []
+        for face in still_unassigned:
+            group_idx = best_group_from_neighbors(face, assigned)
+            if group_idx is not None:
+                assign(face, group_idx)
+                changed = True
+            else:
+                next_round.append(face)
+        still_unassigned = next_round
+
+    # Fallback for truly isolated faces
+    for face in still_unassigned:
+        assign(face, nearest_group_by_distance(face, groups))
+
     return output
+
+
+def nearest_group_by_distance(face, groups):
+    """Fallback: pick the group whose nearest quad face is closest by center distance."""
+    best_dist = float("inf")
+    best_group = 0
+    center = face.calc_center_bounds()
+    for group_idx, group in enumerate(groups):
+        for quad_face in group:
+            dist = (center - quad_face.calc_center_bounds()).length_squared
+            if dist < best_dist:
+                best_dist = dist
+                best_group = group_idx
+    return best_group
+
+
+def similarity_transform(point, old_a, old_b, new_a, new_b):
+    """Map *point* through the similarity transform that sends old_a->new_a and old_b->new_b.
+
+    The transform is a rotation + uniform scale + translation (equivalent to
+    complex multiplication).  Falls back to pure translation when the two old
+    anchors coincide.
+    """
+    d_old = old_b - old_a
+    len_sq = d_old.length_squared
+    if len_sq < 1e-20:
+        return new_a + (point - old_a)
+
+    d_new = new_b - new_a
+    z_re = (d_new.x * d_old.x + d_new.y * d_old.y) / len_sq
+    z_im = (d_new.y * d_old.x - d_new.x * d_old.y) / len_sq
+
+    delta = point - old_a
+    return new_a + Vector((
+        z_re * delta.x - z_im * delta.y,
+        z_re * delta.y + z_im * delta.x,
+    ))
+
+
+def compute_face_center(faces, uv_layer):
+    """Average UV position across all loops in a set of faces."""
+    total = Vector((0.0, 0.0))
+    count = 0
+    for face in faces:
+        for loop in face.loops:
+            total += loop[uv_layer].uv
+            count += 1
+    return total / count if count > 0 else total
+
+
+def realign_straightened_grid(quad_group, uv_layer, original_center):
+    """Translate a straightened quad group to match its original UV center.
+
+    After Grid.straighten_uv places quads in grid-local coordinates starting
+    at (0, 0), this translates the group so its center returns to where it
+    was in the initial Blender unwrap.  The grid's proportions (from 3D edge
+    lengths) are preserved; only position changes.
+    """
+    current_center = compute_face_center(quad_group, uv_layer)
+    offset = original_center - current_center
+    for face in quad_group:
+        for loop in face.loops:
+            loop[uv_layer].uv += offset
+
+
+def align_group_to_processed(quad_group, uv_layer, saved_uvs, processed):
+    """Translate a straightened quad group to align with already-processed faces.
+
+    Finds a vertex shared between the group and a processed face via a
+    non-seam edge, and translates the entire group so that vertex matches.
+    Falls back to original-center translation when no shared vertex exists.
+    """
+    for face in quad_group:
+        for edge in face.edges:
+            if edge.seam:
+                continue
+            for linked in edge.link_faces:
+                if linked.index not in processed:
+                    continue
+                for vert in edge.verts:
+                    target_uv = current_uv = None
+                    for loop in linked.loops:
+                        if loop.vert == vert:
+                            target_uv = loop[uv_layer].uv.copy()
+                            break
+                    for loop in face.loops:
+                        if loop.vert == vert:
+                            current_uv = loop[uv_layer].uv.copy()
+                            break
+                    if target_uv is not None and current_uv is not None:
+                        offset = target_uv - current_uv
+                        for f in quad_group:
+                            for l in f.loops:
+                                l[uv_layer].uv += offset
+                        return
+
+    original_center = Vector((0.0, 0.0))
+    count = 0
+    for face in quad_group:
+        for loop in face.loops:
+            original_center += saved_uvs[(face.index, loop.vert.index)]
+            count += 1
+    original_center /= count
+    realign_straightened_grid(quad_group, uv_layer, original_center)
+
+
+def save_uvs(faces, uv_layer):
+    """Snapshot all UV positions so they survive grid straightening.
+
+    Returns a dict mapping (face_index, vert_index) to a copy of the UV
+    coordinate.  Within a UV island the same mesh vertex has identical UVs
+    across adjacent faces, so the face index disambiguates per-loop values.
+    """
+    saved = {}
+    for face in faces:
+        for loop in face.loops:
+            saved[(face.index, loop.vert.index)] = loop[uv_layer].uv.copy()
+    return saved
+
+
+def collect_anchors(face, uv_layer, processed):
+    """Gather (old_uv, new_uv, vert_index) tuples from processed neighbours.
+
+    Only non-seam edges are followed.  *processed* maps face_index to a
+    saved-UV dict {vert_index: Vector} for faces whose UVs are finalised.
+    """
+    seen = set()
+    anchors = []
+    for edge in face.edges:
+        if edge.seam:
+            continue
+        for linked in edge.link_faces:
+            if linked.index not in processed:
+                continue
+            linked_saved = processed[linked.index]
+            for vert in edge.verts:
+                if vert.index in seen:
+                    continue
+                seen.add(vert.index)
+                old_uv = linked_saved.get(vert.index)
+                if old_uv is None:
+                    continue
+                new_uv = None
+                for loop in linked.loops:
+                    if loop.vert == vert:
+                        new_uv = loop[uv_layer].uv.copy()
+                        break
+                if new_uv is not None:
+                    anchors.append((old_uv, new_uv, vert.index))
+    return anchors
+
+
+def find_anchor_edge_pair(face, anchors):
+    """Find two anchors that share a mesh edge on the given face.
+
+    Picking anchors that share an edge gives a geometrically coherent
+    similarity transform — the opposite vertex is then mapped to preserve
+    the face's shape instead of being snapped to a grid point that could
+    collapse the triangle.  Returns the pair with the longest shared edge
+    in old-UV space, or None if no two anchors share an edge.
+    """
+    anchor_by_vert = {a[2]: a for a in anchors}
+    best_pair = None
+    best_len_sq = -1.0
+
+    for edge in face.edges:
+        v0 = edge.verts[0].index
+        v1 = edge.verts[1].index
+        if v0 in anchor_by_vert and v1 in anchor_by_vert:
+            a0 = anchor_by_vert[v0]
+            a1 = anchor_by_vert[v1]
+            len_sq = (a0[0] - a1[0]).length_squared
+            if len_sq > best_len_sq:
+                best_len_sq = len_sq
+                best_pair = (a0, a1)
+
+    return best_pair
+
+
+def reposition_non_quads(non_quads, uv_layer, saved_uvs, processed):
+    """Place non-quad faces so they stay connected to grid-straightened quads.
+
+    For each non-quad, picks anchor vertices (shared with processed faces via
+    non-seam edges) to define a similarity transform.  Anchor vertices are
+    snapped to their quad-side positions for UV continuity; remaining vertices
+    are mapped through the transform to preserve the face's shape.
+
+    Iterates until all reachable non-quads are placed, handling chains where
+    one non-quad's output anchors the next.
+    """
+    pending = [f for f in non_quads if f.index not in processed]
+
+    while pending:
+        next_pending = []
+        progress = False
+
+        for face in pending:
+            anchors = collect_anchors(face, uv_layer, processed)
+            if not anchors:
+                next_pending.append(face)
+                continue
+
+            if len(anchors) >= 2:
+                edge_pair = find_anchor_edge_pair(face, anchors)
+                a0, a1 = edge_pair if edge_pair else (anchors[0], anchors[1])
+                primary_verts = {a0[2], a1[2]}
+            else:
+                a0 = anchors[0]
+                primary_verts = {a0[2]}
+
+            for loop in face.loops:
+                vid = loop.vert.index
+                if vid in primary_verts:
+                    for _, new_uv, a_vid in anchors:
+                        if a_vid == vid:
+                            loop[uv_layer].uv = new_uv.copy()
+                            break
+                elif len(anchors) >= 2:
+                    old_p = saved_uvs[(face.index, vid)]
+                    loop[uv_layer].uv = similarity_transform(
+                        old_p, a0[0], a1[0], a0[1], a1[1],
+                    )
+                else:
+                    old_p = saved_uvs[(face.index, vid)]
+                    loop[uv_layer].uv = old_p + (a0[1] - a0[0])
+
+            face_saved = {}
+            for loop in face.loops:
+                face_saved[loop.vert.index] = saved_uvs[(face.index, loop.vert.index)]
+            processed[face.index] = face_saved
+            progress = True
+
+        if not progress:
+            break
+        pending = next_pending
 
 
 def calculate_loop_length(loop):
