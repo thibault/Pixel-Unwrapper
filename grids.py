@@ -86,14 +86,20 @@ class GridFace:
         return get_loops_for_edge(self.face, self.edge(dir))
 
     def transform_coords(self, matrix):
+        """Apply a coordinate transform (transpose, flip) to this grid face.
+
+        The edge list is rebuilt using the forward mapping: for each old
+        direction d, d.transform(matrix) gives the new direction, so the
+        old edge goes into that new slot.  (The previous code used the
+        inverse mapping, which silently swapped edges and broke UV
+        continuity after realign.)
+        """
         transformed = matrix @ Vector((self.coord.x, self.coord.y, 1))
         self.coord = Vector2Int(round(transformed.x), round(transformed.y))
-        self.edges = [
-            self.edge(Direction.EAST.transform(matrix)),
-            self.edge(Direction.NORTH.transform(matrix)),
-            self.edge(Direction.WEST.transform(matrix)),
-            self.edge(Direction.SOUTH.transform(matrix)),
-        ]
+        new_edges = [None] * 4
+        for d in Direction:
+            new_edges[d.transform(matrix).value] = self.edge(d)
+        self.edges = new_edges
 
     def overlay_on(self, other: "GridFace", uv_layer, flip_x, flip_y):
         for loop_self, loop_other in zip(
