@@ -23,12 +23,12 @@
 bl_info = {
     "name": "Pixel Unwrapper",
     "author": "Thomas 'noio' van den Berg",
-    "description": "",
-    "blender": (4, 3, 0),
-    "version": (0, 3, 0),
-    "location": "",
+    "description": "Pixel-art-friendly UV unwrapping tools for lo-fi 3D",
+    "blender": (5, 0, 0),
+    "version": (0, 4, 0),
+    "location": "View3D > Sidebar > Pixel Unwrapper",
     "warning": "",
-    "category": "Generic",
+    "category": "UV",
 }
 
 import bpy

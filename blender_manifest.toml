@@ -1,0 +1,11 @@
+schema_version = "1.0.0"
+
+id = "pixel_unwrapper"
+version = "0.4.0"
+name = "Pixel Unwrapper"
+tagline = "Pixel-art-friendly UV unwrapping tools for lo-fi 3D"
+maintainer = "Thibault Jouannic <claude@thibault.miximum.fr>"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+license = ["SPDX:MIT"]
