@@ -181,11 +181,10 @@ class Grid:
     """
 
     def __init__(self, bm, faces):
-        """
-        For a selection of faces in bm,
-        see if they are quads laid out on a grid,
-        and find the 'grid coordinates' for each face.
-        This is helpful for later shaping UVs as a grid as well
+        """Build a grid from a contiguous selection of quad faces.
+
+        Assigns integer grid coordinates to each face by walking from a
+        start face through shared non-seam edges.
         """
 
         # A dictionary of faces, indexed by their bface object
@@ -239,39 +238,30 @@ class Grid:
         self.size = max_coord - min_coord + 1
 
     def _walk(self, face, coord, incoming_edge, edge_dir: Direction):
-        """
-        Add the face to the grid, and walk the neighbors.
-        Given which edge was used to get to this face, and which direction
-        that was assumed to be in, we can walk the other edges
-        and follow the same assumption (that the edges are N, E, S, W)
-        """
+        """Add the face to the grid and recursively walk its quad neighbors."""
+        if face.index not in self._faces or self._faces[face.index] is not None:
+            return
 
-        # All target faces have been initialized as keys with None values
-        # So the dict MUST contain the face (as key) to indicate it should be included
-        # and it MUST be None to indicate it has not yet been walked
-        if face.index in self._faces and self._faces[face.index] is None:
+        gridface = GridFace(face, coord)
+        self._faces[face.index] = gridface
 
-            gridface = GridFace(face, coord)
-            self._faces[face.index] = gridface
+        idx = list(face.edges).index(incoming_edge)
+        north_edge_idx = (idx - edge_dir.value) % 4
 
-            idx = list(face.edges).index(incoming_edge)
-            north_edge_idx = (idx - edge_dir.value) % 4
-            for dir_idx in range(4):
-                edge_idx = (north_edge_idx + dir_idx) % 4
-                edge = face.edges[edge_idx]
-                gridface.edges.append(edge)
-                if not edge.seam:
-                    for other_face in self.other_faces_on_edge(edge, face):
-                        if other_face:
-                            # print(f"f{other_face.index} {Direction(dir_idx)} of {face.index}")
-                            # If we walk from the SOUTH edge, that's the NORTH edge
-                            # of the face we're walking to. So use opposite()
-                            self._walk(
-                                other_face,
-                                coord + Direction(dir_idx).vector(),
-                                edge,
-                                Direction(dir_idx).opposite(),
-                            )
+        for dir_idx in range(4):
+            edge_idx = (north_edge_idx + dir_idx) % 4
+            edge = face.edges[edge_idx]
+            gridface.edges.append(edge)
+            if not edge.seam:
+                direction = Direction(dir_idx)
+                for other_face in self.other_faces_on_edge(edge, face):
+                    if other_face:
+                        self._walk(
+                            other_face,
+                            coord + direction.vector(),
+                            edge,
+                            direction.opposite(),
+                        )
 
     def compute_row_column_sizes(self):
         # We call things horizontal and vertical edges here, but actually
@@ -335,7 +325,6 @@ class Grid:
 
                 column_sizes = [s * new_width / width for s in column_sizes]
                 row_sizes = [s * new_height / height for s in row_sizes]
-                print(f"w:{width} h{height} ROUNDED w:{new_width} h{new_height}")
 
         x_pos = [0] + list(accumulate(column_sizes))
         y_pos = [0] + list(accumulate(row_sizes))
@@ -381,7 +370,6 @@ class Grid:
 
         # TRANSPOSE
         if abs(north_avg.x) > abs(north_avg.y):
-            print(f"TRANSPOSING: NORTH {north_avg} EAST {east_avg}")
             matrix @= Matrix([[0, 1, 0], [1, 0, 0], [0, 0, 1]])
             self.size = Vector2Int(self.size.y, self.size.x)
             north_avg = north_avg.yx
@@ -390,13 +378,11 @@ class Grid:
 
         # FLIP HORIZONTAL
         if east_avg.x < 0:
-            print(f"FLIP HORIZONTAL: {east_avg}")
             matrix = Matrix([[-1, 0, self.size.x - 1], [0, 1, 0], [0, 0, 1]]) @ matrix
             do_transform = True
 
         # FLIP VERTICAL
         if north_avg.y < 0:
-            print(f"FLIP VERTICAL: {north_avg}")
             matrix = Matrix([[1, 0, 0], [0, -1, self.size.y - 1], [0, 0, 1]]) @ matrix
             do_transform = True
 
