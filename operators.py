@@ -504,7 +504,9 @@ class PIXUNWRAP_OT_island_to_free_space(bpy.types.Operator):
             for other in get_all_objects_with_texture(context, texture):
                 if other != obj:  # Exclude this
                     # print(f"Adding islands from {other}")
-                    all_islands.extend(get_islands_from_obj(other, False))
+                    other_islands = get_islands_from_obj(other, False)
+                    if other_islands is not None:
+                        all_islands.extend(other_islands)
 
         if self.ignore_unpinned_islands:
             all_islands = [isl for isl in all_islands if isl.is_any_pinned()]
