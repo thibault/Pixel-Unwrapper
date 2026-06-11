@@ -16,13 +16,6 @@ from .common import (
     vert_between_edges,
 )
 
-GridSnapModes = [
-    ("ALL", "All Vertices", "", 1),
-    ("BOUNDS", "Bounds Only", "", 2),
-    ("NONE", "None", "", 3),
-]
-
-
 class Direction(Enum):
     EAST = 0
     NORTH = 1
