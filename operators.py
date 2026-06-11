@@ -3,9 +3,10 @@ from itertools import chain
 from math import cos, sin, pi
 
 from .common import *
-from .grids import Grid, GridBuildException, GridSnapModes
+from .grids import Grid, GridBuildException
 from .islands import *
 from .packing import find_free_space_for_island, pack_rects
+from .rectilinear import IslandLayout
 from .texture import PixelArray, copy_texture_region, copy_texture_region_transformed
 
 
@@ -741,13 +742,12 @@ class PIXUNWRAP_OT_set_uv_texel_density(bpy.types.Operator):
 
 
 class PIXUNWRAP_OT_unwrap_grid(bpy.types.Operator):
-    """Unwrap Pixel Rect"""
+    """Pixel-coherent unwrap: quads become texel-aligned rectangles and
+    triangles become 45-degree wedges (rectilinear+45 layout solver)"""
 
     bl_idname = "view3d.pixunwrap_unwrap_grid"
     bl_label = "Grid Unwrap"
     bl_options = {"REGISTER", "UNDO"}
-
-    snap: bpy.props.EnumProperty(name="Snap Vertices", items=GridSnapModes)
 
     @classmethod
     def poll(cls, context):
@@ -759,6 +759,7 @@ class PIXUNWRAP_OT_unwrap_grid(bpy.types.Operator):
         obj = context.edit_object
         bm = bmesh.from_edit_mesh(obj.data)
         uv_layer = bm.loops.layers.uv.verify()
+        bm.edges.ensure_lookup_table()
 
         selected_faces = [face for face in bm.faces if face.select]
 
@@ -769,69 +770,49 @@ class PIXUNWRAP_OT_unwrap_grid(bpy.types.Operator):
             self.report({"ERROR"}, str(e))
             return {"CANCELLED"}
 
-        # Process each seam island independently so the resulting UV
-        # island structure matches what basic unwrap produces.
+        # Process each seam island independently.
         seam_islands = get_connected_components(selected_faces, connected_faces)
 
+        failed_islands = []
         for island_faces in seam_islands:
+            layout = IslandLayout(island_faces, density=target_density)
+            error = layout.solve()
+            if error is not None:
+                failed_islands.append((island_faces, error))
+                continue
+
+            # The solver may have cut the island open to make it flattenable
+            # (e.g. tube islands); make those cuts visible as real seams.
+            for edge_index in layout.virtual_cuts:
+                bm.edges[edge_index].seam = True
+
+            # Solver positions are integer texels; anchor the island's
+            # bounding box to the texel origin so corners stay on texels.
+            min_x = min(p.x for p in layout.pos.values())
+            min_y = min(p.y for p in layout.pos.values())
+            for face in island_faces:
+                for loop in face.loops:
+                    p = layout.pos[(face.index, loop.vert.index)]
+                    loop[uv_layer].uv.x = (p.x - min_x) / texture_size
+                    loop[uv_layer].uv.y = (p.y - min_y) / texture_size
+
             for face in selected_faces:
                 face.select = False
             for face in island_faces:
                 face.select = True
-
-            # Clear pins so the initial unwrap produces a single UV island
-            uvs_pin(island_faces, uv_layer, False)
-            bpy.ops.uv.unwrap(
-                method="ANGLE_BASED", fill_holes=True,
-                correct_aspect=True, use_subsurf_data=False, margin=0.01,
-            )
-
-            quad_groups, non_quads_per_group = find_quad_groups(island_faces)
-            if not quad_groups:
-                bpy.ops.view3d.pixunwrap_island_to_free_space(modify_texture=False)
-                continue
-
-            saved = save_uvs(island_faces, uv_layer)
-            processed = {}
-
-            group_order = sorted(
-                range(len(quad_groups)),
-                key=lambda i: len(quad_groups[i]),
-                reverse=True,
-            )
-
-            for rank, gi in enumerate(group_order):
-                quad_group = quad_groups[gi]
-
-                try:
-                    grid = Grid(bm, quad_group)
-                except GridBuildException as e:
-                    self.report({"ERROR"}, str(e))
-                    return {"CANCELLED"}
-
-                grid.realign_to_uv_map(uv_layer)
-                original_center = compute_face_center(quad_group, uv_layer)
-                grid.straighten_uv(uv_layer, self.snap, texture_size, target_density)
-
-                if rank == 0:
-                    realign_straightened_grid(quad_group, uv_layer, original_center)
-                else:
-                    align_group_to_processed(quad_group, uv_layer, saved, processed)
-
-                for face in quad_group:
-                    face_saved = {}
-                    for loop in face.loops:
-                        face_saved[loop.vert.index] = saved[(face.index, loop.vert.index)]
-                    processed[face.index] = face_saved
-
-                reposition_non_quads(non_quads_per_group[gi], uv_layer, saved, processed)
-
             uvs_pin(island_faces, uv_layer)
             bpy.ops.view3d.pixunwrap_island_to_free_space(modify_texture=False)
 
         for face in selected_faces:
             face.select = True
         bmesh.update_edit_mesh(obj.data)
+
+        if failed_islands:
+            details = "; ".join(
+                f"island of face {faces[0].index}: {error}"
+                for faces, error in failed_islands
+            )
+            self.report({"WARNING"}, f"{len(failed_islands)} island(s) could not be solved: {details}")
 
         return {"FINISHED"}
 
