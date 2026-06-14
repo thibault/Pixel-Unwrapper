@@ -731,10 +731,16 @@ class PIXUNWRAP_OT_set_uv_texel_density(bpy.types.Operator):
             self.report({"ERROR"}, str(e))
             return {"CANCELLED"}
 
-        (current_density, scale) = uvs_scale_texel_density(bm, faces, uv_layer, texture_size, target_density)
-        self.report(
-            {"INFO"}, f"Current: {current_density:.1f} PPU. Target: {target_density:.1f} PPU. Scale: {scale:.4f}"
-        )
+        # Rescale each UV island independently around its own center, so a
+        # multi-island selection behaves exactly like rescaling the islands
+        # one by one (and islands keep their position).
+        islands = get_islands_for_faces(bm, faces, uv_layer)
+        for island in islands:
+            island_faces = list(island.get_faces())
+            pivot = 0.5 * (island.min + island.max)
+            uvs_scale_texel_density(bm, island_faces, uv_layer, texture_size, target_density, pivot)
+
+        self.report({"INFO"}, f"Rescaled {len(islands)} island(s) to {target_density:.1f} PPU")
 
         bmesh.update_edit_mesh(obj.data)
 

@@ -277,7 +277,10 @@ def uvs_snap_to_texel_corner(faces, uv_layer, texture_size, skip_pinned=False):
                 uv.y = round(uv.y * texture_size) / texture_size
 
 
-def uvs_scale_texel_density(bm, faces, uv_layer, texture_size, target_density):
+def uvs_scale_texel_density(bm, faces, uv_layer, texture_size, target_density, pivot=None):
+    """Uniformly scale the faces' UVs so their average texel density matches
+    the target. Scales around *pivot* (UV space), or the UV origin if None.
+    """
     mesh_face_area = sum(face.calc_area() for face in faces)
 
     uv_face_areas = measure_all_faces_uv_area(bm, uv_layer)
@@ -286,7 +289,8 @@ def uvs_scale_texel_density(bm, faces, uv_layer, texture_size, target_density):
 
     current_density = sqrt(uv_face_area) / sqrt(mesh_face_area)
     scale = target_density / current_density
-    uvs_translate_rotate_scale(faces, uv_layer, scale=scale)
+    translate = Vector((0, 0)) if pivot is None else pivot * (1 - scale)
+    uvs_translate_rotate_scale(faces, uv_layer, translate=translate, scale=scale)
     return current_density, scale
 
 
