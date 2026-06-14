@@ -101,6 +101,29 @@ def overlap_area(poly_a, poly_b):
     return abs(signed_area(inter))
 
 
+def total_polygon_overlap(polys):
+    """Total pairwise overlap area, with an AABB pre-filter.
+
+    Exact polygon clipping is the layout solver's hottest operation; most
+    face pairs are nowhere near each other, so reject them on bounding
+    boxes first.
+    """
+    boxes = []
+    for poly in polys:
+        xs = [p.x for p in poly]
+        ys = [p.y for p in poly]
+        boxes.append((min(xs), min(ys), max(xs), max(ys)))
+    total = 0.0
+    for i in range(len(polys)):
+        bi = boxes[i]
+        for j in range(i + 1, len(polys)):
+            bj = boxes[j]
+            if bi[0] >= bj[2] or bj[0] >= bi[2] or bi[1] >= bj[3] or bj[1] >= bi[3]:
+                continue
+            total += overlap_area(polys[i], polys[j])
+    return total
+
+
 def polygon_angles(points):
     """Interior angles (degrees) at each vertex of a polygon."""
     angles = []
@@ -602,6 +625,12 @@ class IslandLayout:
                         if ok:
                             yield (ki, kj)
 
+        def cheap_key(dirs):
+            """Inexpensive pre-filter: conflicts and diagonals dominate the
+            full objective in practice; feasibility/overlap usually tie at
+            zero among the surviving candidates."""
+            return (self.count_dir_conflicts(dirs), self.count_diagonals(dirs), fidelity())
+
         def evaluate():
             dirs = self.compute_directions(self.corner_angle)
             conflicts = self.count_dir_conflicts(dirs)
@@ -612,22 +641,38 @@ class IslandLayout:
                     self.count_diagonals(dirs), fidelity())
 
         best_key = evaluate()
-        for _round in range(100):
-            best_move = None
-            for ki, kj in moves():
+        if best_key[:4] == (0, 0, 0, 0):
+            # already perfect (pure quad lattice): no move can improve
+            pass
+        else:
+            for _round in range(100):
+                # Stage 1: rank all moves by the cheap key.
+                candidates = []
+                for ki, kj in moves():
+                    self.corner_angle[ki] += 45
+                    self.corner_angle[kj] -= 45
+                    candidates.append((cheap_key(self.compute_directions(self.corner_angle)), (ki, kj)))
+                    self.corner_angle[ki] -= 45
+                    self.corner_angle[kj] += 45
+                candidates.sort(key=lambda c: c[0])
+
+                # Stage 2: full evaluation (least squares + overlap) only on
+                # the most promising few.
+                best_move = None
+                for _ck, (ki, kj) in candidates[:10]:
+                    self.corner_angle[ki] += 45
+                    self.corner_angle[kj] -= 45
+                    key = evaluate()
+                    if key < best_key:
+                        best_key = key
+                        best_move = (ki, kj)
+                    self.corner_angle[ki] -= 45
+                    self.corner_angle[kj] += 45
+                if best_move is None:
+                    break
+                ki, kj = best_move
                 self.corner_angle[ki] += 45
                 self.corner_angle[kj] -= 45
-                key = evaluate()
-                if key < best_key:
-                    best_key = key
-                    best_move = (ki, kj)
-                self.corner_angle[ki] -= 45
-                self.corner_angle[kj] += 45
-            if best_move is None:
-                break
-            ki, kj = best_move
-            self.corner_angle[ki] += 45
-            self.corner_angle[kj] -= 45
 
         # Global frame: a fully rotated island would have fewer diagonals
         # with a diagonal seed.
@@ -803,12 +848,8 @@ class IslandLayout:
         if with_overlap and feas < 1.0:
             lengths = {key: solution[v] for key, v in slot_var.items()}
             pos = self.compute_positions(edge_dir, lengths)
-            polys = []
-            for f in self.faces:
-                polys.append([pos[(f.index, l.vert.index)] for l in f.loops])
-            for i in range(len(polys)):
-                for j in range(i + 1, len(polys)):
-                    overlap += overlap_area(polys[i], polys[j])
+            polys = [[pos[(f.index, l.vert.index)] for l in f.loops] for f in self.faces]
+            overlap = total_polygon_overlap(polys)
         return feas, overlap
 
     @staticmethod
@@ -1027,11 +1068,7 @@ class IslandLayout:
             edge_len_map = {key: lengths[v] for key, v in slot_var.items()}
             pos = self.compute_positions(self.edge_dir, edge_len_map)
             polys = [[pos[(f.index, l.vert.index)] for l in f.loops] for f in self.faces]
-            total = 0.0
-            for i in range(len(polys)):
-                for j in range(i + 1, len(polys)):
-                    total += overlap_area(polys[i], polys[j])
-            return total
+            return total_polygon_overlap(polys)
 
         # Integer rounding can nudge an overlap-free continuous solution
         # into overlapping faces. Retry with jittered priors and keep the
